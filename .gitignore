@@ -1,0 +1,15 @@
+# Python caches
+__pycache__/
+*.py[cod]
+*$py.class
+
+# Experiment outputs
+runs/
+figures/
+checkpoints/
+
+# Virtual envs
+.venv/
+venv/
+ENV/
+env/
