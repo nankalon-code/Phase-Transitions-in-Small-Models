@@ -50,6 +50,7 @@ PALETTE = {
     "before":       "#B39DDB",   # lavender
     "during":       "#FFD54F",   # amber
     "after":        "#80CBC4",   # teal
+    "llc":          "#AB47BC",   # purple
     "bg":           "#1A1A2E",   # deep navy background
     "panel_bg":     "#16213E",   # panel background
     "grid":         "#2D2D4A",   # grid lines
@@ -69,6 +70,13 @@ def load_history(run_dir: str) -> dict:
 def load_fourier_results(run_dir: str) -> dict:
     with open(Path(run_dir) / "fourier_analysis.json") as f:
         return json.load(f)
+
+def load_llc_results(run_dir: str) -> Optional[dict]:
+    p = Path(run_dir) / "llc_analysis.json"
+    if p.exists():
+        with open(p) as f:
+            return json.load(f)
+    return None
 
 
 def load_config(run_dir: str) -> dict:
@@ -166,6 +174,9 @@ def build_figure(run_dir: str, out_dir: str, emb_dim: int = 0,
     test_acc     = np.array(history["test_acc"])
     weight_norm  = np.array(history.get("weight_norm", []))
 
+    llc_results  = load_llc_results(str(run_dir))
+    has_llc      = llc_results is not None
+
     steps_fourier = np.array(fourier["steps"])
     f_scores      = np.array(fourier["fourier_scores"])
     f_scores_g    = np.array(fourier.get("fourier_scores_global", fourier["fourier_scores"]))
@@ -197,9 +208,11 @@ def build_figure(run_dir: str, out_dir: str, emb_dim: int = 0,
 
     # ── layout ──
     has_wnorm = len(weight_norm) > 0
-    n_top = 4 if has_wnorm else 3
+    n_top = 3
+    if has_wnorm: n_top += 1
+    if has_llc: n_top += 1
 
-    fig = plt.figure(figsize=(22, 22 if has_wnorm else 18), facecolor=PALETTE["bg"])
+    fig = plt.figure(figsize=(22, 22 if n_top > 3 else 18), facecolor=PALETTE["bg"])
     fig.suptitle(
         f"Grokking on Modular Addition — (a + b) mod {p}\n"
         f"d_model={cfg['d_model']}, layers={cfg['n_layers']}, "
@@ -224,7 +237,14 @@ def build_figure(run_dir: str, out_dir: str, emb_dim: int = 0,
     ax1 = fig.add_subplot(top_gs[0])                 # loss
     ax2 = fig.add_subplot(top_gs[1], sharex=ax1)     # accuracy
     ax3 = fig.add_subplot(top_gs[2], sharex=ax1)     # fourier
-    ax_wnorm = fig.add_subplot(top_gs[3], sharex=ax1) if has_wnorm else None
+    curr_ax = 3
+    ax_wnorm = None
+    if has_wnorm:
+        ax_wnorm = fig.add_subplot(top_gs[curr_ax], sharex=ax1)
+        curr_ax += 1
+    ax_llc = None
+    if has_llc:
+        ax_llc = fig.add_subplot(top_gs[curr_ax], sharex=ax1)
 
     # Bottom: 2 panels side by side
     bot_gs = gridspec.GridSpecFromSubplotSpec(
@@ -259,19 +279,29 @@ def build_figure(run_dir: str, out_dir: str, emb_dim: int = 0,
         _plot_weight_norm(ax_wnorm, steps_train, weight_norm,
                           grok_step, smooth_window)
 
+    # ── Panel 4b — LLC ─────────────────────────
+    if has_llc:
+        _plot_llc(ax_llc, llc_results, grok_step)
+
     # ── Panel 5 — Embedding heatmaps ─────────────────
     _plot_heatmaps(ax4_list, run_dir, key_steps, step_labels, step_colors, p)
 
     # ── Panel 6 — FFT power spectra ───────────────────
     _plot_fft_spectra(ax5, run_dir, key_steps, step_labels, step_colors, p, emb_dim)
 
-    # ── shared x-axis formatting ──
     hidden_axes = [ax1, ax2]
     if has_wnorm:
-        hidden_axes.append(ax3)  # ax_wnorm gets the xlabel instead
+        hidden_axes.append(ax3)
+    if has_llc:
+        if has_wnorm:
+            hidden_axes.append(ax_wnorm)
+        else:
+            hidden_axes.append(ax3)
+    
     for ax in hidden_axes:
         plt.setp(ax.get_xticklabels(), visible=False)
-    bottom_shared = ax_wnorm if has_wnorm else ax3
+        
+    bottom_shared = ax_llc if has_llc else (ax_wnorm if has_wnorm else ax3)
     bottom_shared.set_xlabel("Training Step", fontsize=12)
 
     # ── save ──
@@ -280,6 +310,10 @@ def build_figure(run_dir: str, out_dir: str, emb_dim: int = 0,
                 facecolor=PALETTE["bg"])
     print(f"[save] Figure → {out_path}")
     plt.close(fig)
+    
+    if has_llc:
+        _plot_comparison(run_dir, out_dir, p, steps_fourier, f_scores_g, steps_train, test_acc, llc_results, grok_step, dpi)
+        
     return str(out_path)
 
 
@@ -418,6 +452,54 @@ def _plot_weight_norm(ax, steps, weight_norm, grok_step, smooth_window):
                  fontsize=12, fontweight="bold", pad=6)
     ax.legend(loc="upper right", fontsize=9, framealpha=0.7)
     _style_ax(ax)
+
+def _plot_llc(ax, llc_results, grok_step):
+    steps = np.array(llc_results["steps"])
+    means = np.array(llc_results["llc_mean"])
+    stds = np.array(llc_results["llc_std"])
+    
+    ax.plot(steps, means, color=PALETTE["llc"], linewidth=2.2, label="LLC (mean)")
+    ax.fill_between(steps, means - stds, means + stds, color=PALETTE["llc"], alpha=0.2, label="±1σ")
+    
+    add_transition_line(ax, grok_step, label=False)
+    
+    llc_rise = llc_results.get("llc_rise_step")
+    if llc_rise is not None:
+        ax.axvline(llc_rise, color=PALETTE["llc"], linestyle="-.", linewidth=1.6, alpha=0.8, label=f"LLC drop (step {llc_rise})")
+
+    ax.set_ylabel("Local Learning Coeff", fontsize=11)
+    ax.set_title("Panel 6 — LLC Estimation via devinterp SGLD", fontsize=12, fontweight="bold", pad=6)
+    ax.legend(loc="upper left", fontsize=9, framealpha=0.7)
+    _style_ax(ax)
+
+def _plot_comparison(run_dir, out_dir, p, steps_fourier, f_scores, steps_train, test_acc, llc_results, grok_step, dpi):
+    fig, ax = plt.subplots(figsize=(10, 6), facecolor=PALETTE["bg"])
+    ax.set_facecolor(PALETTE["panel_bg"])
+    
+    # Normalize Fourier
+    f_norm = (f_scores - np.min(f_scores)) / (np.max(f_scores) - np.min(f_scores) + 1e-9)
+    ax.plot(steps_fourier, f_norm, color=PALETTE["fourier"], linewidth=2.5, label="Fourier Score (norm)")
+    
+    # Normalize LLC
+    means = np.array(llc_results["llc_mean"])
+    l_norm = (means - np.min(means)) / (np.max(means) - np.min(means) + 1e-9)
+    ax.plot(llc_results["steps"], l_norm, color=PALETTE["llc"], linewidth=2.5, label="LLC Mean (norm)")
+    
+    # Accuracy
+    ax.plot(steps_train, test_acc, color=PALETTE["test"], linewidth=2.5, linestyle="--", label="Test Accuracy")
+    
+    add_transition_line(ax, grok_step, label=True)
+    
+    ax.set_title("Phase 2 Comparison: LLC vs Fourier vs Accuracy", color=PALETTE["text"], fontsize=13, fontweight="bold")
+    ax.set_xlabel("Training Step", color=PALETTE["text"])
+    ax.set_ylabel("Normalized Value", color=PALETTE["text"])
+    ax.legend(facecolor="#1E1E3A", edgecolor=PALETTE["grid"], labelcolor=PALETTE["text"])
+    
+    _style_ax(ax)
+    
+    out_path = Path(out_dir) / f"comparison_p{p}.png"
+    fig.savefig(out_path, dpi=dpi, bbox_inches="tight", facecolor=PALETTE["bg"])
+    plt.close(fig)
 
 
 def _plot_heatmaps(ax_list, run_dir, key_steps, step_labels, step_colors, p):

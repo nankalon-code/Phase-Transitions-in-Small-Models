@@ -87,13 +87,15 @@ def parse_args():
                    help="Accuracy threshold for early stopping (default: 0.90)")
     p.add_argument("--early_stop_patience", type=int,   default=10,
                    help="Consecutive steps above threshold before stopping")
-    p.add_argument("--seeds",      type=int,   nargs="+", default=[42],
+    p.add_argument("--seeds",      type=int,   nargs="+", default=[42, 123, 456],
                    help="Random seeds. Multiple seeds = multi-run with summary. "
                         "Example: --seeds 42 123 456")
     p.add_argument("--skip_train",   action="store_true",
                    help="Skip training (use existing checkpoints)")
     p.add_argument("--skip_analyze", action="store_true",
                    help="Skip Fourier analysis (use existing results)")
+    p.add_argument("--skip_llc", action="store_true",
+                   help="Skip LLC estimation (Phase 2)")
     return p.parse_args()
 
 
@@ -136,6 +138,17 @@ def run_single(args, seed: int, run_dir: str):
     else:
         print("[skip] Fourier analysis skipped.")
 
+    # ── STEP 2.5: LLC Estimation ──────────────────────────────────────
+    if not args.skip_llc:
+        print("\n" + "═"*60)
+        print(f"STEP 2.5 / 3 — LLC ESTIMATION  (seed={seed})")
+        print("═"*60)
+        import subprocess
+        import sys
+        subprocess.check_call([sys.executable, "llc.py", "--run_dir", run_dir, "--seed", str(seed)])
+    else:
+        print("[skip] LLC estimation skipped.")
+
     # ── STEP 3: Visualisation ─────────────────────────────────────────
     print("\n" + "═"*60)
     print(f"STEP 3 / 3 — VISUALISATION  (seed={seed})")
@@ -168,9 +181,9 @@ def main():
     for i, seed in enumerate(seeds):
         if multi:
             run_dir = f"{args.run_dir}_seed{seed}"
-            print("\n" + "▓"*60)
+            print("\n" + "#"*60)
             print(f"  RUN {i+1} / {len(seeds)}  —  seed={seed}")
-            print("▓"*60)
+            print("#"*60)
         else:
             run_dir = args.run_dir
 
@@ -220,6 +233,52 @@ def main():
         print(f"  Final per-dim score  : {np.mean(final_scores):.4f} ± {np.std(final_scores):.4f}")
         print(f"  Final global score   : {np.mean(g_finals):.4f} ± {np.std(g_finals):.4f}")
         print("═"*65)
+
+        # Print LLC Multi-seed summary
+        llc_results = []
+        for seed in seeds:
+            rd = f"{args.run_dir}_seed{seed}" if multi else args.run_dir
+            llc_path = Path(rd) / "llc_analysis.json"
+            if llc_path.exists():
+                with open(llc_path) as f:
+                    llc_results.append(json.load(f))
+        
+        if llc_results:
+            print("\n" + "═"*40)
+            print(f"LLC MULTI-SEED SUMMARY ({len(llc_results)} runs)")
+            print("═"*40)
+            print("Seed | LLC rise | Fourier rise | Grokking | LLC leads Fourier by")
+            llc_leads = []
+            grok_leads = []
+            for r in llc_results:
+                s = r["seed"]
+                lr = r.get("llc_rise_step")
+                fr = r.get("fourier_rise_step")
+                gr = r.get("grokking_step")
+                lf = r.get("lead_lag_vs_fourier")
+                lg = r.get("lead_lag_vs_grokking")
+                
+                s_lr = str(lr) if lr is not None else "N/A"
+                s_fr = str(fr) if fr is not None else "N/A"
+                s_gr = str(gr) if gr is not None else "N/A"
+                s_lf = f"{lf} steps" if lf is not None else "N/A"
+                print(f"{s:<4} | {s_lr:<8} | {s_fr:<12} | {s_gr:<8} | {s_lf}")
+                
+                if lf is not None: llc_leads.append(lf)
+                if lg is not None: grok_leads.append(lg)
+                
+            print("─"*40)
+            if llc_leads:
+                print(f"Mean | -        | -            | -        | {np.mean(llc_leads):.0f} ± {np.std(llc_leads):.0f} steps")
+            print("═"*40)
+            if llc_leads:
+                mean_lf = np.mean(llc_leads)
+                lf_verb = "leads" if mean_lf > 0 else "lags" if mean_lf < 0 else "tracks"
+                print(f"\nRESULT: LLC {lf_verb} Fourier score by {abs(mean_lf):.0f} steps on average")
+            if grok_leads:
+                mean_lg = np.mean(grok_leads)
+                lg_verb = "leads" if mean_lg > 0 else "lags" if mean_lg < 0 else "tracks"
+                print(f"        LLC {lg_verb} grokking by {abs(mean_lg):.0f} steps on average")
     else:
         print(f"\n✓ All done.")
         print(f"  Run dir : {args.run_dir}/")

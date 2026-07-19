@@ -1,5 +1,5 @@
 """
-train.py — Training pipeline for grokking on modular arithmetic.
+train.py ? Training pipeline for grokking on modular arithmetic.
 
 Trains a small transformer on (a + b) mod P, saving full checkpoints
 every CHECKPOINT_EVERY steps. Tracks train/test loss and accuracy at
@@ -26,9 +26,9 @@ import torch.nn as nn
 import torch.nn.functional as F
 from torch.utils.data import DataLoader, TensorDataset
 
-# ──────────────────────────────────────────────
+# ----------------------------------------------
 # Configuration
-# ──────────────────────────────────────────────
+# ----------------------------------------------
 
 @dataclass
 class Config:
@@ -41,12 +41,12 @@ class Config:
     n_heads: int = 4               # number of attention heads
     n_layers: int = 1              # number of transformer blocks
     d_ff: int = 512                # feedforward hidden dim
-    dropout: float = 0.0           # no dropout — weight decay is the regulariser
+    dropout: float = 0.0           # no dropout ? weight decay is the regulariser
 
     # Optimisation
     lr: float = 1e-3
-    weight_decay: float = 1.0      # large WD is essential for grokking
-    betas: tuple = (0.9, 0.98)
+    weight_decay: float = 1.0       # restored to 1.0 for grokking
+    betas: tuple = (0.85, 0.98)     # lower b? to reduce stale-gradient momentum
     steps: int = 10_000            # total gradient steps
 
     # Logging / IO
@@ -54,10 +54,10 @@ class Config:
     run_dir: str = "runs/grokking"
     seed: int = 42
 
-    # Early stopping — useful on free Colab tiers where sessions time out
+    # Early stopping ? useful on free Colab tiers where sessions time out
     early_stop: bool = False           # enable early stopping
     early_stop_acc: float = 0.90       # accuracy threshold to trigger
-    early_stop_patience: int = 10      # consecutive steps above threshold
+    early_stop_patience: int = 50      # raised: 20 was too short, noisy test acc resets streak
 
     # Derived (set in __post_init__)
     vocab_size: int = 0            # p + 2 (tokens: 0..p-1, "+", "=")
@@ -65,12 +65,12 @@ class Config:
 
     def __post_init__(self):
         self.vocab_size = self.p + 2   # tokens 0..p-1, then "+", "="
-        self.betas = tuple(self.betas)  # normalise list→tuple after JSON round-trip
+        self.betas = tuple(self.betas)  # normalise list->tuple after JSON round-trip
 
 
-# ──────────────────────────────────────────────
+# ----------------------------------------------
 # Dataset
-# ──────────────────────────────────────────────
+# ----------------------------------------------
 
 
 def plus_token(p: int) -> int:
@@ -98,8 +98,8 @@ def build_dataset(cfg: Config, device: torch.device):
             pairs.append(seq)
             labels.append((a + b) % cfg.p)
 
-    pairs  = torch.tensor(pairs,  dtype=torch.long, device=device)  # (p², 4)
-    labels = torch.tensor(labels, dtype=torch.long, device=device)  # (p²,)
+    pairs  = torch.tensor(pairs,  dtype=torch.long, device=device)  # (p?, 4)
+    labels = torch.tensor(labels, dtype=torch.long, device=device)  # (p?,)
 
     # Shuffle with config seed for reproducibility
     rng = torch.Generator(device='cpu')
@@ -117,7 +117,7 @@ def build_dataset(cfg: Config, device: torch.device):
 
     # Full-batch dataloaders (dataset small enough to fit in GPU RAM)
     # shuffle=False: data is already permuted by the seeded rng above, and
-    # full-batch training loads the entire dataset in one step anyway —
+    # full-batch training loads the entire dataset in one step anyway ?
     # shuffle=True would only add non-reproducibility for zero benefit.
     train_loader = DataLoader(train_ds, batch_size=len(train_ds), shuffle=False)
     test_loader  = DataLoader(test_ds,  batch_size=len(test_ds),  shuffle=False)
@@ -127,9 +127,9 @@ def build_dataset(cfg: Config, device: torch.device):
     return train_loader, test_loader
 
 
-# ──────────────────────────────────────────────
+# ----------------------------------------------
 # Model
-# ──────────────────────────────────────────────
+# ----------------------------------------------
 
 class MultiHeadSelfAttention(nn.Module):
     def __init__(self, d_model: int, n_heads: int):
@@ -203,7 +203,7 @@ class GrokkingTransformer(nn.Module):
         h   = self.tok_emb(x) + self.pos_emb(pos)     # (B, T, D)
         h   = self.blocks(h)
         h   = self.ln_final(h)
-        return self.head(h[:, -1, :])                  # (B, p) — classify from last position
+        return self.head(h[:, -1, :])                  # (B, p) ? classify from last position
 
     @property
     def embedding_matrix(self) -> np.ndarray:
@@ -211,9 +211,9 @@ class GrokkingTransformer(nn.Module):
         return self.tok_emb.weight.detach().cpu().numpy()
 
 
-# ──────────────────────────────────────────────
+# ----------------------------------------------
 # Training helpers
-# ──────────────────────────────────────────────
+# ----------------------------------------------
 
 @torch.no_grad()
 def evaluate(model: nn.Module, loader: DataLoader, device: torch.device):
@@ -230,44 +230,49 @@ def evaluate(model: nn.Module, loader: DataLoader, device: torch.device):
     return total_loss / total, total_correct / total
 
 
-def save_checkpoint(model, optimizer, step, metrics, cfg, run_dir):
+def _should_checkpoint(step: int, cfg: Config) -> bool:
+    """Return True if this step should be checkpointed."""
+    return step % cfg.checkpoint_every == 0
+
+
+def save_checkpoint(model, step, tr_acc, te_acc, run_dir: str = "grokking"):
+    """Save a lean checkpoint to run_dir/checkpoints/checkpoint_step_{N}.pt."""
     ckpt_dir = Path(run_dir) / "checkpoints"
     ckpt_dir.mkdir(parents=True, exist_ok=True)
-    path = ckpt_dir / f"step_{step:07d}.pt"
+    path = ckpt_dir / f"checkpoint_step_{step}.pt"
     torch.save({
         "step":      step,
-        "cfg":       asdict(cfg),
-        "metrics":   metrics,
+        "train_acc": tr_acc,
+        "test_acc":  te_acc,
         "model":     model.state_dict(),
-        "optimizer": optimizer.state_dict(),
     }, path)
     return str(path)
 
 
-# ──────────────────────────────────────────────
+# ----------------------------------------------
 # Main training loop
-# ──────────────────────────────────────────────
+# ----------------------------------------------
 
 def train(cfg: Optional[Config] = None):
     if cfg is None:
         cfg = Config()
 
-    # ── reproducibility ──
+    # -- reproducibility --
     torch.manual_seed(cfg.seed)
     np.random.seed(cfg.seed)
 
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     print(f"[device] {device}")
 
-    # ── data ──
+    # -- data --
     train_loader, test_loader = build_dataset(cfg, device)
 
-    # ── model ──
+    # -- model --
     model = GrokkingTransformer(cfg).to(device)
     n_params = sum(p.numel() for p in model.parameters())
     print(f"[model] {n_params:,} parameters")
 
-    # ── optimiser — AdamW with high weight decay ──
+    # -- optimiser ? AdamW with high weight decay --
     optimizer = torch.optim.AdamW(
         model.parameters(),
         lr=cfg.lr,
@@ -275,12 +280,12 @@ def train(cfg: Optional[Config] = None):
         betas=cfg.betas,
     )
 
-    # ── run directory ──
+    # -- run directory --
     run_dir = Path(cfg.run_dir)
     run_dir.mkdir(parents=True, exist_ok=True)
     (run_dir / "checkpoints").mkdir(exist_ok=True)
 
-    # ── history container ──
+    # -- history container --
     history = {
         "step":           [],
         "train_loss":     [],
@@ -291,13 +296,12 @@ def train(cfg: Optional[Config] = None):
         "checkpoint_paths": {},
     }
 
-    # ── save step-0 checkpoint (random init) ──
-    m0 = {"train_loss": 0, "test_loss": 0, "train_acc": 0, "test_acc": 0}
-    ck = save_checkpoint(model, optimizer, 0, m0, cfg, run_dir)
+    # -- save step-0 checkpoint (random init) --
+    ck = save_checkpoint(model, 0, 0.0, 0.0, str(run_dir))
     history["checkpoint_paths"][0] = ck
-    print(f"[ckpt] step=0 → {ck}")
+    print(f"[ckpt] step=0 -> {ck}")
 
-    # ── training ──
+    # -- training --
     model.train()
     step        = 0
     t0          = time.time()
@@ -314,9 +318,9 @@ def train(cfg: Optional[Config] = None):
         optimizer.step()
         step += 1
 
-        # ── train metrics from existing logits (no redundant forward pass) ──
+        # -- train metrics from existing logits (no redundant forward pass) --
         # Note: tr_loss is the pre-step loss (the loss that caused the gradient).
-        # This is standard practice in ML training — not a bug.
+        # This is standard practice in ML training ? not a bug.
         with torch.no_grad():
             tr_loss = loss.item()
             tr_acc  = (logits.argmax(-1) == train_y_full).float().mean().item()
@@ -328,7 +332,7 @@ def train(cfg: Optional[Config] = None):
                 if "ln" not in name
             )
 
-        # ── test evaluation every step ──
+        # -- test evaluation every step --
         te_loss, te_acc = evaluate(model, test_loader, device)
 
         history["step"].append(step)
@@ -338,19 +342,19 @@ def train(cfg: Optional[Config] = None):
         history["test_acc"].append(te_acc)
         history["weight_norm"].append(w_norm)
 
-        # ── early stopping ──
+        # -- early stopping --
         if cfg.early_stop:
             if te_acc >= cfg.early_stop_acc:
                 _acc_streak += 1
                 if _acc_streak >= cfg.early_stop_patience:
-                    print(f"\n[early stop] test_acc≥{cfg.early_stop_acc:.0%} "
-                          f"for {cfg.early_stop_patience} consecutive steps — "
+                    print(f"\n[early stop] test_acc>={cfg.early_stop_acc:.0%} "
+                          f"for {cfg.early_stop_patience} consecutive steps ? "
                           f"stopping at step {step}.")
                     break
             else:
                 _acc_streak = 0
 
-        # ── periodic logging ──
+        # -- periodic logging --
         if step % 100 == 0 or step == 1:
             elapsed = time.time() - t0
             print(
@@ -360,29 +364,25 @@ def train(cfg: Optional[Config] = None):
                 f"elapsed={elapsed:.1f}s"
             )
 
-        # ── checkpoint ──
-        if step % cfg.checkpoint_every == 0:
-            metrics = {
-                "train_loss": tr_loss, "test_loss": te_loss,
-                "train_acc": tr_acc,   "test_acc": te_acc,
-            }
-            ck = save_checkpoint(model, optimizer, step, metrics, cfg, run_dir)
+        # -- checkpoint (dense in transition window, sparse elsewhere) --
+        if _should_checkpoint(step, cfg):
+            ck = save_checkpoint(model, step, tr_acc, te_acc, str(run_dir))
             history["checkpoint_paths"][step] = ck
             if step % 500 == 0:
-                print(f"[ckpt] step={step} → {ck}")
+                tag = "[ckpt]"
+                print(f"{tag} step={step} -> {ck}")
 
-    # ── save final checkpoint ──
-    if step % cfg.checkpoint_every != 0:
-        metrics = {
-            "train_loss": history["train_loss"][-1],
-            "test_loss":  history["test_loss"][-1],
-            "train_acc":  history["train_acc"][-1],
-            "test_acc":   history["test_acc"][-1],
-        }
-        ck = save_checkpoint(model, optimizer, step, metrics, cfg, run_dir)
+    # -- save final checkpoint if the last step wasn't already checkpointed --
+    if not _should_checkpoint(step, cfg):
+        ck = save_checkpoint(
+            model, step,
+            history["train_acc"][-1],
+            history["test_acc"][-1],
+            str(run_dir)
+        )
         history["checkpoint_paths"][step] = ck
 
-    # ── persist history ──
+    # -- persist history --
     hist_path = run_dir / "history.json"
     # Convert checkpoint_paths keys to strings for JSON serialisation
     history_json = {k: v for k, v in history.items()}
@@ -391,9 +391,9 @@ def train(cfg: Optional[Config] = None):
     }
     with open(hist_path, "w") as f:
         json.dump(history_json, f, indent=2)
-    print(f"[done] history saved → {hist_path}")
+    print(f"[done] history saved -> {hist_path}")
 
-    # ── save config ──
+    # -- save config --
     cfg_path = run_dir / "config.json"
     with open(cfg_path, "w") as f:
         json.dump(asdict(cfg), f, indent=2)
@@ -401,16 +401,16 @@ def train(cfg: Optional[Config] = None):
     return history, cfg
 
 
-# ──────────────────────────────────────────────
+# ----------------------------------------------
 # CLI entry point
-# ──────────────────────────────────────────────
+# ----------------------------------------------
 
 def parse_args():
     parser = argparse.ArgumentParser(description="Train transformer on modular addition (grokking)")
     parser.add_argument("--p",           type=int,   default=113,    help="Modulus")
     parser.add_argument("--steps",       type=int,   default=10000,  help="Total training steps")
     parser.add_argument("--lr",          type=float, default=1e-3,   help="Learning rate")
-    parser.add_argument("--wd",          type=float, default=1.0,    help="Weight decay")
+    parser.add_argument("--wd",          type=float, default=0.5,    help="Weight decay")
     parser.add_argument("--d_model",     type=int,   default=128,    help="Embedding dimension")
     parser.add_argument("--n_layers",    type=int,   default=1,      help="Number of transformer layers")
     parser.add_argument("--run_dir",     type=str,   default="runs/grokking", help="Output directory")
